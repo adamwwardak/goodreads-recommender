@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Goodreads recommender case study covering Spark ALS on 228 million interactions, MinHash market segmentation, and a local Dataproc-style cluster.">
+  <title>Goodreads Recommender | Spark Case Study</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <a class="wordmark" href="#top">Goodreads Recommender</a>
+    <nav aria-label="Case study">
+      <a href="#pipeline">Pipeline</a>
+      <a href="#results">Results</a>
+      <a href="#reranking">Reranking</a>
+      <a href="#cluster">Local cluster</a>
+      <a href="#stack">Tech stack</a>
+      <a href="https://github.com/adamwwardak/goodreads-recommender">GitHub</a>
+    </nav>
+  </header>
+  <main id="top">
+    <section class="hero" aria-labelledby="title">
+      <div>
+        <p class="label">Spark pipeline and modeling lead · Two-person NYU team · DS-GA 1004 Big Data</p>
+        <h1 id="title">Book recommendations from 228 million reads</h1>
+        <p class="lead">I built the Spark pipeline that trained and evaluated book recommenders on the full Goodreads interaction table, on NYU’s Dataproc cluster and on a Dataproc-style cluster I built in Docker.</p>
+      </div>
+      <div class="source-card">
+        <p class="label">Best model</p>
+        <h2>42.1 percent of users</h2>
+        <p>Implicit ALS at rank 300, with ratings folded into its confidence weights, placed each user’s held-out book in their top 100 for 42.1 percent of users. The popularity baseline reached 16.9 percent.</p>
+      </div>
+    </section>
+    <ul class="tech" aria-label="Core technologies">
+      <li>Python</li><li>PySpark</li><li>Spark MLlib</li><li>Hadoop HDFS and YARN</li><li>Docker Compose</li><li>LightGBM</li><li>PyTorch</li><li>Polars</li>
+    </ul>
+    <dl class="metrics" aria-label="Project data">
+      <div><dt>Interactions</dt><dd>228.6M</dd></div>
+      <div><dt>Evaluated users</dt><dd>766,036</dd></div>
+      <div><dt>Books modeled</dt><dd>224,255</dd></div>
+      <div><dt>Candidate rows</dt><dd>705M</dd></div>
+      <div><dt>Best hit@100</dt><dd>0.421</dd></div>
+    </dl>
+
+    <section class="section" id="pipeline" aria-labelledby="pipeline-title">
+      <div class="intro">
+        <p class="label">Pipeline architecture</p>
+        <h2 id="pipeline-title">One split feeding three workstreams</h2>
+        <p>The CSV files became Parquet with explicit schemas, which cut the interaction table from 4.0 GB to 977.7 MB. An audit of the full table found no repeated user-book pairs. Every popularity ranking, model feature, and filter came from training data only.</p>
+      </div>
+      <figure class="ascii-figure">
+        <pre aria-label="Goodreads pipeline and cluster diagram">┌─────────────────────────────────────────────────────────────────────────┐
+│ Goodreads interactions · 228,648,342 rows in a 4.0 GB CSV               │
+└────────────────────────────────────┬────────────────────────────────────┘
+                                     │ explicit schemas
+┌────────────────────────────────────▼────────────────────────────────────┐
+│ Parquet on HDFS · 977.7 MB, about 4:1 smaller                           │
+│ ├── Duplicate audit · 0 repeated user-book pairs                        │
+│ └── User-preserving leave-one-out split · seed 1004                     │
+│     766,036 evaluated users · 225,420,087 training rows                 │
+│     one validation and one test book per user                           │
+└──────────┬─────────────────────────┬─────────────────────────┬──────────┘
+           │                         │                         │
+┌──────────▼──────────┐   ┌──────────▼──────────┐   ┌──────────▼──────────┐
+│ Market segmentation │   │ Recommenders        │   │ Reranking           │
+│ ├── CountVectorizer │   │ ├── Popularity      │   │ ├── 705M candidates │
+│ ├── MinHashLSH      │   │ ├── Explicit ALS    │   │ ├── Graph residual  │
+│ │   8 hash tables   │   │ ├── Implicit ALS    │   │ ├── LightGCN on GPU │
+│ └── Jaccard ≥ 0.8   │   │ │   rank 40 to 300  │   │ └── LambdaRank      │
+│     top 100 pairs   │   │ └── Combined ALS    │   │     blend           │
+└─────────────────────┘   └──────────┬──────────┘   └──────────┬──────────┘
+                                     │                         │
+┌────────────────────────────────────▼─────────────────────────▼──────────┐
+│ Recommender evaluation · top 100 per user, books already read removed   │
+│ hit@100 · NDCG@100 · MAP · catalog coverage · popularity share          │
+└─────────────────────────────────────────────────────────────────────────┘
+
+┌──────────────────────────────────┐   ┌──────────────────────────────────┐
+│ Local Dataproc-style cluster     │   │ NYU Dataproc                     │
+│ Docker Compose on a workstation  │   │ Shared teaching cluster          │
+│ ├── HDFS NameNode and DataNode   │   │ ├── Spark 3.5.3 on YARN          │
+│ ├── YARN ResourceManager         │   │ ├── Batched evaluation           │
+│ │   and NodeManager              │   │ │   in 20 resumable batches      │
+│ ├── Spark 3.5.8 client, Jupyter  │   │ ├── ALS factors saved to HDFS    │
+│ └── Spark History Server         │   │ └── Ranks 100 to 150 validated   │
+└──────────────────────────────────┘   └──────────────────────────────────┘
+              Same spark-submit jobs and scripts on both clusters</pre>
+        <figcaption>The pipeline from raw interactions to evaluation, and the two clusters that ran it.</figcaption>
+      </figure>
+      <div class="split notes">
+        <article><h3>Evaluation design</h3><p>Splitting rows at random would scatter one reader’s history across training and evaluation. Users with at least five read books each gave up one read book for validation and a different one for test, and kept everything else for training. Each model ranked 100 unread books per user, and the main metric is whether the held-out book appears in that list.</p></article>
+        <article><h3>Contributions</h3><p>I built the Spark pipeline, ran it on NYU Dataproc, built the local cluster, diagnosed the models, wrote the report’s analysis, and curated the final scripts. Matas Griskaitis drafted the final report and validated the scripts in parallel. We made the final modeling decisions together from the measured outputs.</p></article>
+      </div>
+    </section>
+
+    <section class="section" id="results" aria-labelledby="results-title">
+      <div class="intro">
+        <p class="label">Results</p>
+        <h2 id="results-title">Reading behavior beats star ratings</h2>
+        <p>Explicit ALS predicted star ratings with an RMSE of 0.82 but recovered the held-out book for only 0.6 percent of users, because ratings cover fewer than half the interactions and measure liking more than what someone reads next. Implicit ALS treats reads and reviews as evidence of interest and improved at every rank tested.</p>
+      </div>
+      <figure>
+        <img src="assets/rank-sweep.webp" width="2000" height="1080" alt="Test hit@100 rising from 0.322 at ALS rank 40 to 0.412 at rank 300, with the combined model at 0.421 and the popularity baseline at 0.169" loading="lazy">
+        <figcaption>The curve had not flattened at rank 300, where local compute and time limits ended the sweep.</figcaption>
+      </figure>
+      <table>
+        <caption>Test metrics by model</caption>
+        <thead><tr><th scope="col">Model</th><th scope="col">hit@100</th><th scope="col">NDCG@100</th><th scope="col">MAP</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">Popularity baseline</th><td>0.169</td><td>0.054</td><td>0.028</td></tr>
+          <tr><th scope="row">Explicit ALS, rank 80</th><td>0.006</td><td>0.002</td><td>0.001</td></tr>
+          <tr><th scope="row">Implicit ALS, rank 300</th><td>0.412</td><td>0.161</td><td>0.101</td></tr>
+          <tr><th scope="row">Combined ALS, rank 300, w = 1.0</th><td>0.421</td><td>0.159</td><td>0.097</td></tr>
+        </tbody>
+      </table>
+      <p class="reading">The combined model adds rating strength to the implicit confidence, so four- and five-star ratings raise it without replacing the read and review signal. It found the held-out book more often, while pure implicit ALS ranked it higher when both found it.</p>
+    </section>
+
+    <section class="section split" aria-labelledby="segmentation-title">
+      <div class="intro">
+        <p class="label">Market segmentation</p>
+        <h2 id="segmentation-title">Books that share their readers</h2>
+        <p>Two books share a market position when the same people read them, measured as the Jaccard similarity of their reader sets. Comparing every pair of 223,588 books is infeasible, so MinHashLSH with 8 hash tables returned candidate pairs at similarity 0.8 or higher. The top 100 pairs fall between 0.966 and 1.000.</p>
+      </div>
+      <article class="source-card">
+        <h3>Same-series clusters</h3>
+        <p>Spot checks showed the highest pairs are numbered volumes of the same series, such as The Walking Dead graphic novels, whose reader sets are nearly identical. A same-series filter would surface overlap between different works.</p>
+      </article>
+    </section>
+
+    <section class="section" id="reranking" aria-labelledby="reranking-title">
+      <div class="intro">
+        <p class="label">Reranking ceiling</p>
+        <h2 id="reranking-title">Candidate recall and the top 100</h2>
+        <p>I exported the top 1,000 ALS candidates for every user, 705 million rows written in 20 batches, and trained a graph-neighborhood residual and a LightGBM LambdaRank model with LightGCN embedding features trained on a 24 GB GPU. Three rerankers converged near 0.40 hit@100 although the held-out book sat in the candidate pool for 62.6 percent of users.</p>
+      </div>
+      <figure>
+        <img src="assets/reranker-ceiling.webp" width="2000" height="920" alt="Rerankers reach about 0.40 hit@100 while the held-out book appears in the candidate pool for 0.626 of users at 1,000 candidates and 0.724 at 3,000" loading="lazy">
+        <figcaption>Reranker results use their own protocol, so the ALS baseline here is ALS ordering inside the exported pool. Widening the pool to 3,000 candidates added 0.002 to hit@100, and the larger ALS rank was the change that improved results.</figcaption>
+      </figure>
+    </section>
+
+    <section class="section split" id="cluster" aria-labelledby="cluster-title">
+      <div class="intro">
+        <p class="label">Local cluster</p>
+        <h2 id="cluster-title">Dataproc behavior on one workstation</h2>
+        <p>NYU Dataproc is a shared teaching cluster, so the core pipeline was validated there and the large experiments moved to a Docker Compose cluster running HDFS, YARN, a Spark client with Jupyter, and the Spark History Server. Running YARN locally kept spark-submit commands, scheduling, shuffles, and memory failures close to Dataproc’s. The popularity baseline scored 0.1694 locally and 0.1688 on NYU, and implicit ALS at rank 150 scored 0.388 and 0.387.</p>
+        <p>Long shared-cluster jobs failed from lost executors and an HDFS namespace quota, so trained ALS factors went to HDFS and evaluation ran in 20 batches that each wrote their own results. An interrupted job resumed without retraining.</p>
+      </div>
+      <article class="source-card">
+        <h3>Python holdout example</h3>
+        <p>The standalone sample reproduces the split rules and the single-item metrics. Seven tests check that light readers are left out, that held-out books are distinct and missing from training, that the split is reproducible, that NDCG and average precision follow position, and that read books are removed before ranking.</p>
+        <p><a href="https://github.com/adamwwardak/goodreads-recommender/tree/main/examples">Python example and tests</a></p>
+      </article>
+    </section>
+
+    <section class="section" id="stack" aria-labelledby="tools-title">
+      <div class="intro"><h2 id="tools-title">Tech stack</h2></div>
+      <dl class="tool-list">
+        <div><dt>Hadoop 3.3.6 HDFS and YARN, Spark 3.5</dt><dd>Parquet storage and distributed jobs on NYU Dataproc and the local cluster</dd></div>
+        <div><dt>PySpark and Spark MLlib</dt><dd>ALS recommenders, MinHashLSH, and CountVectorizer</dd></div>
+        <div><dt>Spark RankingMetrics, NumPy, and pandas</dt><dd>hit@100, NDCG@100, MAP, coverage, and RMSE</dd></div>
+        <div><dt>LightGBM, PyTorch on ROCm, and Polars</dt><dd>LambdaRank and LightGCN reranking experiments</dd></div>
+        <div><dt>Docker Compose and Java 11</dt><dd>Local Dataproc-style cluster with Jupyter and the Spark History Server</dd></div>
+        <div><dt>UCSD Book Graph</dt><dd>Goodreads interactions from Wan and McAuley, 2018, not included in the repository</dd></div>
+      </dl>
+    </section>
+  </main>
+  <footer>
+    <span>Goodreads Recommender</span>
+    <a href="https://github.com/adamwwardak/filing-intel-engine">Filing Intelligence Engine case study</a>
+  </footer>
+</body>
+</html>
